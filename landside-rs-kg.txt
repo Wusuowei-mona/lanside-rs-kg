@@ -1,0 +1,204 @@
+# -*- coding: utf-8 -*-
+import os
+import json
+import math
+import tempfile
+from datetime import datetime, timedelta
+from typing import Tuple, List, Optional
+
+import ee
+import geemap
+import geopandas as gpd
+import numpy as np
+import rasterio
+from rasterio.mask import mask
+from shapely.geometry import shape, mapping, box, Point, Polygon
+from shapely.ops import unary_union
+from tqdm import tqdm
+
+# ============== RS image load ==============
+S2_COLLECTION = "COPERNICUS/S2_SR"   # Sentinel-2 L2A
+CLOUD_PCT_MAX = 10                   # cloud%
+GRID_SIZE_M = 1000                   # grid 1 km 
+MONTH_WIN = 1                       
+BANDS = ["B2","B3","B4","B8"]        
+MODEL_TYPE = "tf"                   
+MODEL_PATH = "/path/to/unetpp_savedmodel_or_h5"   
+OUT_DIR = "./outputs"                
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# ============== load model unet++ ==============
+if MODEL_TYPE == "tf":
+    import tensorflow as tf
+    # 支持 SavedModel 或 .h5
+    try:
+        UNET = tf.keras.models.load_model(MODEL_PATH, compile=False)
+    except Exception as e:
+        raise RuntimeError(f"can not load：{MODEL_PATH}, {e}")
+elif MODEL_TYPE == "torch":
+    import torch
+    UNET = torch.jit.load(MODEL_PATH, map_location="cpu").eval()
+else:
+    raise ValueError("MODEL_TYPE change 'tf' 或 'torch'")
+
+# ==============Tools==============
+def parse_time(text_time: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+"""
+Convert text time to a start and end time window.
+- Support full date '2024-07-15'
+- Support for '2024-07' or '2024'
+- Return (start, end)
+"""
+    if not text_time:
+        return None, None
+    try:
+        if len(text_time) == 10:  # YYYY-MM-DD
+            t0 = datetime.strptime(text_time, "%Y-%m-%d")
+            return t0 - timedelta(days=30*MONTH_WIN), t0 + timedelta(days=30*MONTH_WIN)
+        elif len(text_time) == 7: # YYYY-MM
+            t0 = datetime.strptime(text_time, "%Y-%m")
+            # 以当月为窗口中心 ±1月
+            return t0 - timedelta(days=30*MONTH_WIN), t0 + timedelta(days=30*MONTH_WIN)
+        elif len(text_time) == 4: # YYYY
+            t0 = datetime.strptime(text_time, "%Y")
+            return t0, t0 + timedelta(days=365)
+    except Exception:
+        pass
+    return None, None
+
+def load_admin_layers(county_shp, township_shp, village_shp) -> gpd.GeoDataFrame:
+"""
+Read the county/township/village administrative districts and merge them into a single GeoDataFrame.
+Require each layer to include a unique name field, such as NAME or NAME_zh.
+"""
+    gdf_list = []
+    for pth, level in [(county_shp, "county"), (township_shp, "township"), (village_shp, "village")]:
+        if pth and os.path.exists(pth):
+            gdf = gpd.read_file(pth)
+            gdf["level"] = level
+            
+            name_col = next((c for c in ["NAME","NAME_zh","name","NAME_CHN"] if c in gdf.columns), None)
+            if not name_col:
+                raise ValueError(f"{pth} can not find（NAME/NAME_zh/name/NAME_CHN）")
+            gdf = gdf.rename(columns={name_col: "ADMIN_NAME"})
+            gdf_list.append(gdf[["ADMIN_NAME","level","geometry"]])
+    return gpd.GeoDataFrame(pd.concat(gdf_list, ignore_index=True), crs=gdf_list[0].crs)
+
+def match_smallest_admin(gdf_admin: gpd.GeoDataFrame, area_name: str) -> gpd.GeoDataFrame:
+"""
+Match text area_name to the smallest administrative unit (priority village, then township, then county).
+Simple strings contain matches; Fuzzy matching/alias tables can be added if necessary.
+"""
+    levels = ["village","township","county"]
+    for lv in levels:
+        hit = gdf_admin[(gdf_admin["level"]==lv) & (gdf_admin["ADMIN_NAME"].str.contains(area_name, case=False, na=False))]
+        if len(hit) > 0:
+          
+            geom = unary_union(hit.geometry)
+            return gpd.GeoDataFrame({"ADMIN_NAME":[area_name], "level":[lv], "geometry":[geom]}, crs=gdf_admin.crs)
+    raise ValueError(f"can not find：{area_name}")
+
+def mask_s2_clouds(img):
+
+    qa = img.select('QA60')
+    cloudBitMask = 1 << 10
+    cirrusBitMask = 1 << 11
+    mask = qa.bitwiseAnd(cloudBitMask).eq(0).And(qa.bitwiseAnd(cirrusBitMask).eq(0))
+    return img.updateMask(mask).divide(10000)
+
+def get_s2_mosaic(aoi: ee.Geometry, start: datetime, end: datetime) -> ee.Image:
+
+    col = (ee.ImageCollection(S2_COLLECTION)
+           .filterBounds(aoi)
+           .filterDate(ee.Date(start), ee.Date(end))
+           .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUD_PCT_MAX))
+           .map(mask_s2_clouds))
+
+    return col.median().select(BANDS)
+
+def export_chip(image: ee.Image, aoi: ee.Geometry, out_tif: str, scale: int = 10):
+    """
+   Crop the GEE image to AOI and export it to GeoTIFF
+    """
+
+    geemap.ee_export_image(image.clip(aoi), filename=out_tif, scale=scale, region=aoi, file_per_band=False)
+
+def tile_grid_over_aoi(aoi_geo: Polygon, grid_size_m: int) -> List[Polygon]:
+    """
+Generate a regular mesh on the AOI range (approximation: use an AOI circumscribed rectangle, divide the grid by a given meter, and intersect the AOI).Make sure that the AOI CRS is the projected coordinates in meters. If it is latitude and longitude, to_crs to the appropriate projection (e.g. EPSG: 3857/4547).
+    """
+    minx, miny, maxx, maxy = aoi_geo.bounds
+    nx = math.ceil((maxx - minx) / grid_size_m)
+    ny = math.ceil((maxy - miny) / grid_size_m)
+    cells = []
+    for i in range(nx):
+        for j in range(ny):
+            cell = box(minx + i*grid_size_m, miny + j*grid_size_m,
+                       minx + (i+1)*grid_size_m, miny + (j+1)*grid_size_m)
+            inter = cell.intersection(aoi_geo)
+            if not inter.is_empty:
+                cells.append(inter)
+    return cells
+
+def run_unet_on_tif(in_tif: str, out_prob_tif: str, threshold: float = 0.5):
+    """
+ Run U-Net inference on the cropped image GeoTIFF and output probability/mask GeoTIFF.
+- Input: Multi-band (B2, B3, B4, B8), normalized to [0,1] is done in the mask step
+- An example of monolithic reasoning is given here; Actually can do sliding window/tile reasoning
+    """
+    with rasterio.open(in_tif) as src:
+        img = src.read()  # [bands, H, W]
+        profile = src.profile
+
+       img_np = np.transpose(img, (1,2,0)).astype(np.float32)
+
+    if MODEL_TYPE == "tf":
+        prob = UNET.predict(np.expand_dims(img_np, 0), verbose=0)[0]  # [H,W,1]
+        prob = np.squeeze(prob)
+    else:
+        with torch.no_grad():
+            t = torch.from_numpy(np.expand_dims(np.transpose(img_np, (2,0,1)), 0))  # [1,C,H,W]
+            prob = UNET(t).sigmoid().squeeze().cpu().numpy()
+
+    mask_bin = (prob >= threshold).astype(np.uint8)
+
+
+    profile.update(count=1, dtype=rasterio.float32)
+    with rasterio.open(out_prob_tif.replace(".tif","_prob.tif"), "w", **profile) as dst:
+        dst.write(prob.astype(np.float32), 1)
+    profile.update(dtype=rasterio.uint8)
+    with rasterio.open(out_prob_tif, "w", **profile) as dst:
+        dst.write(mask_bin, 1)
+
+def vectorize_mask(mask_tif: str, out_shp: str, min_area_m2: float = 500.0):
+    """
+Vectorize the mask raster to polygons, removing small patches.
+    """
+    import shapely
+    from shapely.geometry import shape
+    import fiona
+    with rasterio.open(mask_tif) as src:
+        image = src.read(1)
+        transform = src.transform
+        crs = src.crs
+
+
+    from rasterio.features import shapes
+    geoms = []
+    for geom, val in shapes(image, transform=transform):
+        if val == 1:
+            poly = shape(geom)
+            if poly.area >= min_area_m2:
+                geoms.append(poly)
+
+    gdf = gpd.GeoDataFrame(geometry=geoms, crs=crs)
+    gdf.to_file(out_shp)
+
+def first_positive_time(dates: List[datetime], preds: List[int]) -> Optional[datetime]:
+    """
+    Given the date of the imagery sorted by time and the label of whether the landslide was detected, the time when it first occurred (approximate time of occurrence) is returned.
+    """
+    for d, p in sorted(zip(dates, preds), key=lambda x: x[0]):
+        if p == 1:
+            return d
+    return None
